@@ -66,6 +66,22 @@ version: 1.0.0 (build 9000, commit abc1234)
 built with GNU 11.4.0 for Linux x86_64
 ```
 
+## Experimental `buun-pascal` Workflow
+
+In addition to upstream `ggml-org/llama.cpp` builds ([`build.yml`](.github/workflows/build.yml)), this repository includes a manual workflow ([`build-buun-pascal.yml`](.github/workflows/build-buun-pascal.yml)) that builds [`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp) with Pascal (`sm_61`) kernel optimizations:
+
+- **`joris-sta/llama-cpp-pascal`** (`apply_joris_patches`, default `true`): native Turbo3 compressed-KV Flash Attention, `PTQ1` ternary `DP4A` matmul kernels, chunk-staged Gated DeltaNet (`sm_61`), per-layer `q8_0` KV pinning, and server retention improvements.
+- **`madsteph74/pascallama.cpp`** (`apply_pascallama_patch`, default `true`): retunes `mmq-config-pascal-dp4a.cuh` to 96-row tiles and uncomments the DP4A `#pragma unroll` directives in `mmq-vec-dot.cuh`. Applied programmatically so it survives upstream quant additions.
+- **Oracle test binaries** (`include_tests`, default `true`): packages `test-turbo3-native`, `test-ptq1-pascal`, and `test-gdn-chunk-pascal` alongside `llama-cli`, `llama-server`, and `llama-bench` so you can validate the kernels directly on your Pascal GPU.
+- **Base ref** (`buun_ref`, default `1c5e564bba73755efb306850aca6bf1bd303e1f0`): pinned to the `buun-llama-cpp` commit where all 5 `joris-sta` patches apply cleanly.
+- **CPU & CUDA flags**: both workflows build with `-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF` (safe for non-AVX-512 CPUs such as Coffee Lake / i7-9700 on GitHub-hosted runners) and `-DGGML_CUDA_FORCE_MMQ=ON -DGGML_CUDA_FA_ALL_QUANTS=ON` (plus `-DGGML_CUDA_FA=ON -DGGML_CUDA_TURBO_FA=ON` on `buun-pascal`).
+- **Release**: published as a GitHub pre-release tagged `buun-pascal-<sha>` (not pruned by the `b####` cleanup job in `build.yml`).
+
+### Runtime Tips (Tesla P4 / `sm_61`)
+
+- Enable persistence mode on the host: `nvidia-smi -pm 1`.
+- If you hit an upstream `sm_61` `mmvq` fusion regression, test running with `GGML_CUDA_DISABLE_FUSION=1`.
+
 ## Troubleshooting
 
 - **NVIDIA Drivers**: Check that your NVIDIA drivers are working with `nvidia-smi`. The driver must be **≥ 525.60.13** (any CUDA 12.x driver works, thanks to CUDA minor version compatibility).

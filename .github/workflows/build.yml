@@ -191,8 +191,13 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="61" \
             -DGGML_CUDA_ARCHITECTURES="61" \
             -DCMAKE_CUDA_FLAGS="-Wno-deprecated-gpu-targets" \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON \
             -DGGML_CUDA_FORCE_MMQ=ON \
             -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_AVX512=OFF \
             -DBUILD_SHARED_LIBS=OFF \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_NCCL=OFF \

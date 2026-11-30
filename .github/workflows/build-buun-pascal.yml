@@ -1,0 +1,243 @@
+name: Build buun-llama-cpp for Pascal GPUs (CUDA 12 / sm61)
+
+on:
+  workflow_dispatch:
+    inputs:
+      buun_ref:
+        description: 'spiritbuun/buun-llama-cpp commit/branch/tag to build (default: pinned commit where all 5 joris-sta patches apply cleanly)'
+        required: false
+        default: '1c5e564bba73755efb306850aca6bf1bd303e1f0'
+      apply_joris_patches:
+        description: 'Apply joris-sta/llama-cpp-pascal patches (Turbo3 FA, PTQ1 DP4A, GDN chunk, per-layer q8_0 KV, server retention)'
+        type: boolean
+        required: false
+        default: true
+      apply_pascallama_patch:
+        description: 'Apply madsteph74/pascallama.cpp Pascal DP4A tuning (96-row MMQ tiles + #pragma unroll)'
+        type: boolean
+        required: false
+        default: true
+      include_tests:
+        description: 'Build and package the 3 joris-sta CUDA oracle test binaries (test-turbo3-native, test-ptq1-pascal, test-gdn-chunk-pascal)'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: build-buun-pascal
+  cancel-in-progress: false
+
+env:
+  BUUN_REPO: spiritbuun/buun-llama-cpp
+  JORIS_REPO: joris-sta/llama-cpp-pascal
+  CUDA_VERSION: '12.2'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    container:
+      # Matches the local CUDA 12.2 environment
+      image: nvidia/cuda:12.2.2-devel-ubuntu22.04
+
+    steps:
+      - name: Install System Prerequisites
+        run: |
+          apt-get update && apt-get install -y \
+            git cmake build-essential curl jq tar ninja-build ccache libssl-dev python3
+
+      - name: Checkout spiritbuun/buun-llama-cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BUUN_REPO }}
+          ref: ${{ inputs.buun_ref || '1c5e564bba73755efb306850aca6bf1bd303e1f0' }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Checkout joris-sta/llama-cpp-pascal patches
+        if: ${{ inputs.apply_joris_patches }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.JORIS_REPO }}
+          path: .patches/llama-cpp-pascal
+          fetch-depth: 1
+
+      - name: Configure git and determine base commit
+        id: buildinfo
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          SHORT_SHA=$(git rev-parse --short=9 HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+          echo "number=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+          echo "Base buun-llama-cpp commit: $SHORT_SHA ($FULL_SHA), count=$COMMIT_COUNT"
+
+      - name: Apply joris-sta/llama-cpp-pascal patches
+        if: ${{ inputs.apply_joris_patches }}
+        id: joris
+        run: |
+          JORIS_SHA=$(git -C .patches/llama-cpp-pascal rev-parse --short=9 HEAD)
+          echo "sha=$JORIS_SHA" >> "$GITHUB_OUTPUT"
+          echo "Applying joris-sta/llama-cpp-pascal patches @ $JORIS_SHA"
+
+          for p in .patches/llama-cpp-pascal/patches/*.patch; do
+            echo "Applying $(basename "$p")..."
+            git am --3way "$p"
+          done
+
+      - name: Apply madsteph74/pascallama.cpp Pascal DP4A MMQ tuning
+        if: ${{ inputs.apply_pascallama_patch }}
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          # 1. Retune all Pascal DP4A MMQ CASE(...) rows in mmq-config-pascal-dp4a.cuh to 96-row tiles
+          cfg_path = pathlib.Path("ggml/src/ggml-cuda/mmq-config-pascal-dp4a.cuh")
+          cfg_text = cfg_path.read_text()
+          cfg_pattern = re.compile(
+              r"(CASE\([^,]+,\s*256,\s*2,\s*64,\s*)\d+(,\s*GGML_CUDA_MMQ_SRAM_LAYOUT_)"
+          )
+          cfg_new, cfg_count = cfg_pattern.subn(r"\g<1>96\g<2>", cfg_text)
+          if cfg_count == 0:
+              sys.exit(f"ERROR: No CASE(...) rows matched in {cfg_path}")
+          cfg_path.write_text(cfg_new)
+          print(f"Updated {cfg_count} CASE(...) rows in {cfg_path} to 96-row tiles")
+
+          # 2. Uncomment DP4A `#pragma unroll` directives in mmq-vec-dot.cuh
+          vd_path = pathlib.Path("ggml/src/ggml-cuda/mmq-vec-dot.cuh")
+          vd_text = vd_path.read_text()
+          vd_new, vd_count = re.subn(r"^//\s*#pragma unroll\b", "#pragma unroll", vd_text, flags=re.MULTILINE)
+          if vd_count == 0:
+              sys.exit(f"ERROR: No commented '#pragma unroll' lines matched in {vd_path}")
+          vd_path.write_text(vd_new)
+          print(f"Uncommented {vd_count} '#pragma unroll' lines in {vd_path}")
+          PY
+          git diff --stat ggml/src/ggml-cuda/mmq-config-pascal-dp4a.cuh ggml/src/ggml-cuda/mmq-vec-dot.cuh
+
+      - name: Clean up temporary patch directory
+        run: |
+          rm -rf .patches
+
+      - name: Set up ccache cache directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-buun-pascal-cuda122-sm61-${{ steps.buildinfo.outputs.short_sha }}-${{ inputs.apply_joris_patches }}-${{ inputs.apply_pascallama_patch }}
+          restore-keys: |
+            ccache-buun-pascal-cuda122-sm61-${{ steps.buildinfo.outputs.short_sha }}-
+            ccache-buun-pascal-cuda122-sm61-
+
+      - name: Configure ccache environment
+        run: |
+          ccache --max-size=2G
+          ccache -z
+
+      - name: Configure CMake for CUDA ${{ env.CUDA_VERSION }} & sm_61 (i7-9700 AVX2, Ninja + ccache)
+        run: |
+          rm -rf build
+
+          # Build tests only when joris-sta patches + include_tests are both enabled
+          BUILD_TESTS=OFF
+          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+            BUILD_TESTS=ON
+          fi
+
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="61" \
+            -DGGML_CUDA_ARCHITECTURES="61" \
+            -DCMAKE_CUDA_FLAGS="-Wno-deprecated-gpu-targets" \
+            -DGGML_CUDA_FA=ON \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON \
+            -DGGML_CUDA_TURBO_FA=ON \
+            -DGGML_CUDA_FORCE_MMQ=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_AVX512=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_NCCL=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS="${BUILD_TESTS}" \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_IS_DEV=OFF \
+            -DLLAMA_BUILD_NUMBER=${{ steps.buildinfo.outputs.number }} \
+            -DLLAMA_BUILD_COMMIT=${{ steps.buildinfo.outputs.short_sha }} \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile buun-llama-cpp targets
+        run: |
+          TARGETS=(llama-cli llama-server llama-bench)
+          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+            TARGETS+=(test-turbo3-native test-ptq1-pascal test-gdn-chunk-pascal)
+          fi
+          echo "Building targets: ${TARGETS[*]}"
+          cmake --build build --config Release --target "${TARGETS[@]}" -j$(nproc)
+
+      - name: Print ccache Statistics
+        run: |
+          ccache -s
+
+      - name: Package Binary Artifacts
+        run: |
+          SHORT_SHA="${{ steps.buildinfo.outputs.short_sha }}"
+          FOLDER_NAME="buun-pascal-cuda12-sm61-${SHORT_SHA}"
+          mkdir -p "$FOLDER_NAME"
+
+          for bin in llama-cli llama-server llama-bench; do
+            if [ -f "build/bin/$bin" ]; then
+              cp "build/bin/$bin" "$FOLDER_NAME/"
+            fi
+          done
+
+          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+            for bin in test-turbo3-native test-ptq1-pascal test-gdn-chunk-pascal; do
+              if [ -f "build/bin/$bin" ]; then
+                cp "build/bin/$bin" "$FOLDER_NAME/"
+              else
+                echo "ERROR: Expected oracle test binary build/bin/$bin was not produced" >&2
+                exit 1
+              fi
+            done
+          fi
+
+          ls -lh "$FOLDER_NAME"
+          du -sh "$FOLDER_NAME"
+          tar -czvf "${FOLDER_NAME}.tar.gz" "$FOLDER_NAME"
+
+      - name: Create GitHub Pre-Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: buun-pascal-${{ steps.buildinfo.outputs.short_sha }}
+          name: "buun-pascal ${{ steps.buildinfo.outputs.short_sha }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          body: |
+            Experimental Pascal (`sm_61`) build of [`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp) @ `${{ steps.buildinfo.outputs.short_sha }}` compiled with CUDA ${{ env.CUDA_VERSION }} and Coffee Lake / AVX2 CPU flags (`GGML_NATIVE=OFF`, `AVX2/FMA/F16C=ON`, `AVX512=OFF`).
+
+            ### Applied Patches & Flags
+            - **`joris-sta/llama-cpp-pascal`:** `${{ inputs.apply_joris_patches }}` ${{ inputs.apply_joris_patches && format('(@ `{0}`)', steps.joris.outputs.sha) || '' }}
+            - **`madsteph74/pascallama.cpp` (96-row MMQ tiles + `#pragma unroll`):** `${{ inputs.apply_pascallama_patch }}`
+            - **Oracle test binaries included:** `${{ inputs.apply_joris_patches && inputs.include_tests }}` (`test-turbo3-native`, `test-ptq1-pascal`, `test-gdn-chunk-pascal`)
+            - **CUDA flags:** `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_ALL_QUANTS=ON`, `GGML_CUDA_TURBO_FA=ON`, `GGML_CUDA_FORCE_MMQ=ON`
+
+            Requires the CUDA ${{ env.CUDA_VERSION }} runtime libraries and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) on the host (or set `LD_LIBRARY_PATH` to a directory containing them).
+          prerelease: true
+          make_latest: false
+          files: buun-pascal-cuda12-sm61-${{ steps.buildinfo.outputs.short_sha }}.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
