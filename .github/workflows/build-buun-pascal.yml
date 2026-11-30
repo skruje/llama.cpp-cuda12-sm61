@@ -1,6 +1,10 @@
 name: Build buun-llama-cpp for Pascal GPUs (CUDA 12 / sm61)
 
 on:
+  # Temporary trigger to test on this branch before merging to main (remove before merging)
+  push:
+    branches:
+      - pascal-optimization
   workflow_dispatch:
     inputs:
       buun_ref:
@@ -37,6 +41,10 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    env:
+      APPLY_JORIS: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_joris_patches }}
+      APPLY_PASCALLAMA: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_pascallama_patch }}
+      INCLUDE_TESTS: ${{ github.event_name != 'workflow_dispatch' || inputs.include_tests }}
     defaults:
       run:
         shell: bash
@@ -59,7 +67,7 @@ jobs:
           submodules: recursive
 
       - name: Checkout joris-sta/llama-cpp-pascal patches
-        if: ${{ inputs.apply_joris_patches }}
+        if: ${{ env.APPLY_JORIS == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ${{ env.JORIS_REPO }}
@@ -83,7 +91,7 @@ jobs:
           echo "Base buun-llama-cpp commit: $SHORT_SHA ($FULL_SHA), count=$COMMIT_COUNT"
 
       - name: Apply joris-sta/llama-cpp-pascal patches
-        if: ${{ inputs.apply_joris_patches }}
+        if: ${{ env.APPLY_JORIS == 'true' }}
         id: joris
         run: |
           JORIS_SHA=$(git -C .patches/llama-cpp-pascal rev-parse --short=9 HEAD)
@@ -96,7 +104,7 @@ jobs:
           done
 
       - name: Apply madsteph74/pascallama.cpp Pascal DP4A MMQ tuning
-        if: ${{ inputs.apply_pascallama_patch }}
+        if: ${{ env.APPLY_PASCALLAMA == 'true' }}
         run: |
           python3 - <<'PY'
           import pathlib, re, sys
@@ -132,7 +140,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-buun-pascal-cuda122-sm61-${{ steps.buildinfo.outputs.short_sha }}-${{ inputs.apply_joris_patches }}-${{ inputs.apply_pascallama_patch }}
+          key: ccache-buun-pascal-cuda122-sm61-${{ steps.buildinfo.outputs.short_sha }}-${{ env.APPLY_JORIS }}-${{ env.APPLY_PASCALLAMA }}
           restore-keys: |
             ccache-buun-pascal-cuda122-sm61-${{ steps.buildinfo.outputs.short_sha }}-
             ccache-buun-pascal-cuda122-sm61-
@@ -148,7 +156,7 @@ jobs:
 
           # Build tests only when joris-sta patches + include_tests are both enabled
           BUILD_TESTS=OFF
-          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+          if [ "$APPLY_JORIS" = "true" ] && [ "$INCLUDE_TESTS" = "true" ]; then
             BUILD_TESTS=ON
           fi
 
@@ -184,7 +192,7 @@ jobs:
       - name: Compile buun-llama-cpp targets
         run: |
           TARGETS=(llama-cli llama-server llama-bench)
-          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+          if [ "$APPLY_JORIS" = "true" ] && [ "$INCLUDE_TESTS" = "true" ]; then
             TARGETS+=(test-turbo3-native test-ptq1-pascal test-gdn-chunk-pascal)
           fi
           echo "Building targets: ${TARGETS[*]}"
@@ -206,7 +214,7 @@ jobs:
             fi
           done
 
-          if [ "${{ inputs.apply_joris_patches }}" = "true" ] && [ "${{ inputs.include_tests }}" = "true" ]; then
+          if [ "$APPLY_JORIS" = "true" ] && [ "$INCLUDE_TESTS" = "true" ]; then
             for bin in test-turbo3-native test-ptq1-pascal test-gdn-chunk-pascal; do
               if [ -f "build/bin/$bin" ]; then
                 cp "build/bin/$bin" "$FOLDER_NAME/"
@@ -230,9 +238,9 @@ jobs:
             Experimental Pascal (`sm_61`) build of [`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp) @ `${{ steps.buildinfo.outputs.short_sha }}` compiled with CUDA ${{ env.CUDA_VERSION }} and Coffee Lake / AVX2 CPU flags (`GGML_NATIVE=OFF`, `AVX2/FMA/F16C=ON`, `AVX512=OFF`).
 
             ### Applied Patches & Flags
-            - **`joris-sta/llama-cpp-pascal`:** `${{ inputs.apply_joris_patches }}` ${{ inputs.apply_joris_patches && format('(@ `{0}`)', steps.joris.outputs.sha) || '' }}
-            - **`madsteph74/pascallama.cpp` (96-row MMQ tiles + `#pragma unroll`):** `${{ inputs.apply_pascallama_patch }}`
-            - **Oracle test binaries included:** `${{ inputs.apply_joris_patches && inputs.include_tests }}` (`test-turbo3-native`, `test-ptq1-pascal`, `test-gdn-chunk-pascal`)
+            - **`joris-sta/llama-cpp-pascal`:** `${{ env.APPLY_JORIS }}` ${{ env.APPLY_JORIS == 'true' && format('(@ `{0}`)', steps.joris.outputs.sha) || '' }}
+            - **`madsteph74/pascallama.cpp` (96-row MMQ tiles + `#pragma unroll`):** `${{ env.APPLY_PASCALLAMA }}`
+            - **Oracle test binaries included:** `${{ env.APPLY_JORIS == 'true' && env.INCLUDE_TESTS == 'true' }}` (`test-turbo3-native`, `test-ptq1-pascal`, `test-gdn-chunk-pascal`)
             - **CUDA flags:** `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_ALL_QUANTS=ON`, `GGML_CUDA_TURBO_FA=ON`, `GGML_CUDA_FORCE_MMQ=ON`
 
             Requires the CUDA ${{ env.CUDA_VERSION }} runtime libraries and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) on the host (or set `LD_LIBRARY_PATH` to a directory containing them).
