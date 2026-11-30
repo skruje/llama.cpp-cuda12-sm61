@@ -182,6 +182,8 @@ jobs:
             -DGGML_NCCL=OFF \
             -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON \
             -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DLLAMA_BUILD_TESTS="${BUILD_TESTS}" \
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_IS_DEV=OFF \
