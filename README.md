@@ -26,15 +26,9 @@ CUDA 12.2 is used to match the target environment. CUDA 13.0 dropped Maxwell, Pa
 | `PQ1_0` | 144 | `Q1_0` codec at group size 64 |
 | `PQ2_0M` | 145 | Min/max range-scale `Q2_0`, group 128, KV-cache only |
 
-These use ids ≥ 142 so they coexist with upstream's types rather than redefining them. The fork also ships a unified `llama` binary in addition to `llama-cli`, `llama-server` and `llama-bench`.
+These use ids ≥ 142 so they coexist with upstream's types rather than redefining them.
 
 The fork's default branch is `prism`; releases are tagged `prism-b<build>-<sha>` (e.g. `prism-b12232-f702476`).
-
-### What this build does and does not give you on Pascal
-
-The fork's CUDA work is aimed at modern hardware — its fast paths for `PTQ1_0` / `PQ2_0` are gated on Turing, Ada, Hopper and Blackwell (`GGML_CUDA_CC_TURING` and above). **There is no Prism-authored Pascal tuning.** The `mmq-config-pascal-*.cuh` files are upstream's, inherited unchanged.
-
-What you do get on SM_61 is the new **quantisation formats themselves**: the `vec_dot_*` dispatch in `mmvq.cu` is unconditional, so `PQ2_0`, `PTQ1_0`, `PQ1_0` and `PQ2_0M` all run on Pascal via the generic paths — just without the arch-specific prefetch and multi-column kernels. That is the reason to use this build on a P4: access to the low-bit formats, not extra speed.
 
 The fork's own CI targets CUDA 12.4+, but it compiles cleanly on 12.2: the version-gated code paths (`CCCL_MAJOR_VERSION >= 3`, `CUDART_VERSION >= 12080`) fall back to portable implementations. The shipped binary was verified to contain `sm_61` SASS and no other architecture.
 
@@ -92,7 +86,7 @@ Both workflows follow the same shape, with different tag patterns.
 ### Which build should I use?
 
 - **Mainline (`build.yml`)** — the safe default. Tracks upstream llama.cpp and supports the standard quantisation formats.
-- **PrismML (`build-prismml.yml`)** — use this if you need the fork's private low-bit formats (`PQ2_0`, `PTQ1_0`, `PQ1_0`, `PQ2_0M`), which mainline cannot load. It also ships a unified `llama` binary that dispatches to the subcommands. Note that the fork's arch-specific fast paths for these formats do not apply to Pascal — see [above](#what-this-build-does-and-does-not-give-you-on-pascal).
+- **PrismML (`build-prismml.yml`)** — use this if you need the fork's private low-bit formats (`PQ2_0`, `PTQ1_0`, `PQ1_0`, `PQ2_0M`), which mainline cannot load.
 
 Both are built with identical CUDA 12.2 / SM_61 settings and have the same runtime requirements, so you can switch between them freely.
 
