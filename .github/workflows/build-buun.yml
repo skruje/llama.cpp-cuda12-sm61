@@ -1,0 +1,317 @@
+name: Build buun-llama-cpp for Pascal GPUs (CUDA 12 / sm61)
+
+# Sibling of build.yml (ggml-org) and build-prismml.yml (PrismML fork). This one
+# tracks spiritbuun/buun-llama-cpp. The three are independent: disjoint tag
+# namespaces, separate ccache keys, and each cleanup job prunes only its own tags.
+
+on:
+  schedule:
+    # Polls the buun repo every 6 hours for new tags
+    - cron: '0 */6 * * *'
+  workflow_dispatch: # Allows manual triggers from GitHub UI
+    inputs:
+      tag:
+        description: 'buun tag to (re)build, e.g. b9637. Leave empty to build whatever is new.'
+        required: false
+        default: ''
+
+# Never run two polls/builds at once (avoids duplicate release creation / racing cleanup)
+concurrency:
+  group: build-buun-llama-cpp
+  cancel-in-progress: false
+
+env:
+  # buun-llama-cpp is an experimental llama.cpp fork for inference research.
+  # It publishes git tags (b#### and v#.#.#) but no GitHub releases, so this
+  # workflow polls tags rather than releases.
+  UPSTREAM_REPO: spiritbuun/buun-llama-cpp
+  # Number of buun-b#### pre-releases to keep in this repo (v* releases are always kept)
+  KEEP_PRERELEASES: 10
+  # CUDA version of the build image. Matches the local CUDA 12.2 environment.
+  # CUDA 13 dropped Pascal entirely, so 12.x is the last series that can target sm_61.
+  # NOTE: the container image cannot use the env context, so it is hardcoded in
+  # the build job below - keep it in sync with CUDA_VERSION.
+  CUDA_VERSION: '12.2'
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
+      has_work: ${{ steps.check.outputs.has_work }}
+    steps:
+      - name: Determine which upstream tags need building
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANUAL_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          # v#.#.# tags (kept forever) and b#### tags (pruned)
+          STABLE_RE='^v?[0-9]+\.[0-9]+\.[0-9]+$'
+          PRE_RE='^b[0-9]+$'
+          API="https://api.github.com/repos"
+          AUTH=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
+
+          # buun releases are namespaced as buun-<tag> so they cannot collide with
+          # build.yml's b#### releases or its cleanup regex.
+          release_exists() {
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$API/${{ github.repository }}/releases/tags/buun-$1")
+            [ "$code" = "200" ]
+          }
+
+          TAGS=()
+
+          if [ -n "$MANUAL_TAG" ]; then
+            # Explicit request: always (re)build this tag
+            echo "Manual request for tag: $MANUAL_TAG"
+            TAGS+=("$MANUAL_TAG")
+          else
+            # buun has no GitHub releases, so enumerate tags directly.
+            UPSTREAM=$(curl -fsS "${AUTH[@]}" "$API/$UPSTREAM_REPO/tags?per_page=100")
+
+            # Newest numbered tag (v#.#.#)
+            STABLE=$(echo "$UPSTREAM" | jq -r --arg re "$STABLE_RE" \
+              '[.[] | .name | select(test($re))] | .[0] // empty')
+
+            # Newest b#### tag (highest build number)
+            PRE=$(echo "$UPSTREAM" | jq -r --arg re "$PRE_RE" \
+              '[.[] | .name | select(test($re))]
+               | sort_by(ltrimstr("b") | tonumber) | last // empty')
+
+            echo "Newest upstream stable: ${STABLE:-none} | newest b####: ${PRE:-none}"
+
+            for T in "$STABLE" "$PRE"; do
+              [ -z "$T" ] && continue
+              if release_exists "$T"; then
+                echo "$T already built, skipping"
+              else
+                echo "$T is new, will build"
+                TAGS+=("$T")
+              fi
+            done
+          fi
+
+          if [ ${#TAGS[@]} -eq 0 ]; then
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix={"tag":[]}' >> "$GITHUB_OUTPUT"
+          else
+            MATRIX=$(printf '%s\n' "${TAGS[@]}" | jq -R . | jq -sc '{tag: .}')
+            echo "has_work=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+            echo "Matrix: $MATRIX"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.has_work == 'true'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    permissions:
+      contents: write  # Grants GITHUB_TOKEN permission to create releases and upload artifacts
+    defaults:
+      run:
+        # Container jobs can default to sh (dash); make sure steps run under bash
+        shell: bash
+    container:
+      # Matches the local CUDA 12.2 environment
+      image: nvidia/cuda:12.2.2-devel-ubuntu22.04
+
+    steps:
+      - name: Install System Prerequisites
+        run: |
+          apt-get update && apt-get install -y \
+            git cmake build-essential curl jq tar ninja-build ccache libssl-dev
+
+      - name: Checkout buun-llama-cpp at tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ matrix.tag }}
+          # Shallow clone: the build number comes from the tag, so the full
+          # history is not needed.
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Determine build number and commit
+        id: buildinfo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Inside the container the workspace is owned by a different user, which makes
+          # git refuse to run ("dubious ownership") and llama.cpp then falls back to
+          # "build 0, commit unknown". Mark everything as safe.
+          git config --global --add safe.directory '*'
+
+          TAG="${{ matrix.tag }}"
+          COMMIT=$(git rev-parse --short=9 HEAD)
+
+          # b#### tags already carry the build number. For v#.#.# tags the number
+          # is upstream's commit count, which the API reports in the Link header of
+          # a single-commit request (rel="last" -> page=<count>).
+          case "$TAG" in
+            b[0-9]*)
+              NUMBER="${TAG#b}"
+              ;;
+            *)
+              NUMBER=$(curl -fsSI \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${UPSTREAM_REPO}/commits?sha=${TAG}&per_page=1" \
+                | tr -d '\r' \
+                | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p')
+              if [ -z "$NUMBER" ]; then
+                echo "Could not determine commit count for ${TAG}"; exit 1
+              fi
+              ;;
+          esac
+
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Build number: $NUMBER | commit: $COMMIT"
+
+      - name: Set up ccache cache directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-buun-cuda122-sm61-${{ matrix.tag }}
+          restore-keys: |
+            ccache-buun-cuda122-sm61-
+
+      - name: Configure ccache environment
+        run: |
+          ccache --max-size=2G
+          ccache -z
+
+      - name: Configure CMake for CUDA ${{ env.CUDA_VERSION }} & sm_61 (Ninja + ccache)
+        run: |
+          rm -rf build
+
+          # buun honours CMAKE_CUDA_ARCHITECTURES (its ggml/src/ggml-cuda/CMakeLists.txt
+          # lists 61 as the Pascal/DP4A target), so a plain "61" build produces real
+          # sm_61 SASS plus PTX.
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="61" \
+            -DCMAKE_CUDA_FLAGS="-Wno-deprecated-gpu-targets" \
+            -DGGML_CUDA_FA=ON \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON \
+            -DGGML_CUDA_TURBO_FA=ON \
+            -DGGML_CUDA_FORCE_MMQ=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_AVX512=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_CUDA_NCCL=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_IS_DEV=OFF \
+            -DLLAMA_BUILD_NUMBER=${{ steps.buildinfo.outputs.number }} \
+            -DLLAMA_BUILD_COMMIT=${{ steps.buildinfo.outputs.commit }} \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile buun-llama-cpp
+        run: |
+          cmake --build build --config Release -j$(nproc)
+
+      - name: Print ccache Statistics
+        run: |
+          ccache -s
+
+      - name: Verify build info
+        run: |
+          # The binaries cannot run here (no libcuda.so.1 on the runner), so check the
+          # generated build-info.cpp that gets compiled into them instead.
+          INFO=$(find build -name build-info.cpp | head -n1)
+          echo "Checking $INFO"
+          cat "$INFO"
+          grep -q "LLAMA_BUILD_NUMBER = ${{ steps.buildinfo.outputs.number }};" "$INFO"
+          grep -q "\"${{ steps.buildinfo.outputs.commit }}\"" "$INFO"
+
+      - name: Package Binary Artifacts
+        run: |
+          FOLDER_NAME="llama-cuda12-sm61-buun-${{ matrix.tag }}"
+          mkdir -p "$FOLDER_NAME"
+
+          # Package the main operational tools plus the unified `llama` binary
+          for bin in llama llama-cli llama-server llama-bench; do
+            if [ -f "build/bin/$bin" ]; then
+              cp "build/bin/$bin" "$FOLDER_NAME/"
+            fi
+          done
+
+          # llama-cli/llama-server/llama-bench are the minimum useful set
+          for bin in llama-cli llama-server llama-bench; do
+            if [ ! -f "$FOLDER_NAME/$bin" ]; then
+              echo "ERROR: expected binary build/bin/$bin was not produced" >&2
+              exit 1
+            fi
+          done
+
+          du -sh "$FOLDER_NAME"
+
+          # Package as top-level folder archive
+          tar -czvf "${FOLDER_NAME}.tar.gz" "$FOLDER_NAME"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Namespaced so buun's b#### tags cannot collide with build.yml's b#### releases
+          tag_name: buun-${{ matrix.tag }}
+          name: "buun-llama-cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          body: |
+            Automated build of [`spiritbuun/buun-llama-cpp`](https://github.com/${{ env.UPSTREAM_REPO }}) at `${{ matrix.tag }}` (build ${{ steps.buildinfo.outputs.number }}, commit ${{ steps.buildinfo.outputs.commit }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
+
+            Built vanilla from the upstream tag - no patches applied. CUDA flags: `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_ALL_QUANTS=ON`, `GGML_CUDA_TURBO_FA=ON`, `GGML_CUDA_FORCE_MMQ=ON`.
+
+            Requires the CUDA ${{ env.CUDA_VERSION }} runtime libraries and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) on the host (or set `LD_LIBRARY_PATH` to a directory containing them).
+          # buun-b#### builds are marked as pre-releases; buun-v* releases are regular releases
+          prerelease: ${{ startsWith(matrix.tag, 'b') }}
+          make_latest: ${{ !startsWith(matrix.tag, 'b') }}
+          files: llama-cuda12-sm61-buun-${{ matrix.tag }}.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  cleanup:
+    # Keep every buun-v* release, but only the newest N buun-b#### pre-releases
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Prune old buun-b#### pre-releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$REPO/releases?per_page=100" | jq -s 'add' > releases.json
+
+          # buun-b#### releases, newest (highest number) first; skip the newest $KEEP_PRERELEASES
+          jq -r --argjson keep "$KEEP_PRERELEASES" '
+            [.[] | select(.tag_name | test("^buun-b[0-9]+$"))]
+            | sort_by(.tag_name | ltrimstr("buun-b") | tonumber) | reverse | .[$keep:]
+            | .[] | "\(.id) \(.tag_name)"' releases.json > to_delete.txt
+
+          if [ ! -s to_delete.txt ]; then
+            echo "Nothing to prune"
+            exit 0
+          fi
+
+          while read -r ID TAG; do
+            echo "Deleting old pre-release $TAG (release id $ID)"
+            gh api -X DELETE "repos/$REPO/releases/$ID"
+            gh api -X DELETE "repos/$REPO/git/refs/tags/$TAG" || true
+          done < to_delete.txt
