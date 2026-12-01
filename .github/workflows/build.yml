@@ -1,29 +1,37 @@
-name: Build llama.cpp for Pascal GPUs (CUDA 12 / sm61)
+name: Build PrismML llama.cpp for Pascal GPUs (CUDA 12 / sm61)
 
 on:
   schedule:
-    # Polls upstream every 6 hours for new stable and b#### releases
+    # Polls the PrismML fork every 6 hours for new prism-b#### releases
     - cron: '0 */6 * * *'
   workflow_dispatch: # Allows manual triggers from GitHub UI
     inputs:
       tag:
-        description: 'Upstream tag to (re)build, e.g. 1.0.0 or b5000. Leave empty to build whatever is new.'
+        description: 'PrismML tag to (re)build, e.g. prism-b12232-f702476. Leave empty to build whatever is new.'
         required: false
         default: ''
 
 # Never run two polls/builds at once (avoids duplicate release creation / racing cleanup)
 concurrency:
-  group: build-llama-cpp
+  group: build-prismml-llama-cpp
   cancel-in-progress: false
 
 env:
-  UPSTREAM_REPO: ggml-org/llama.cpp
-  # Number of b#### pre-releases to keep in this repo (stable releases are always kept)
+  # PrismML fork of llama.cpp (Bonsai low-bit formats + runtime features on top of mainline).
+  # Its default branch is `prism`; releases are tagged `prism-b<build>-<sha>`.
+  UPSTREAM_REPO: PrismML-Eng/llama.cpp
+  UPSTREAM_BRANCH: prism
+  # Number of prism-b#### pre-releases to keep in this repo (v* releases are always kept)
   KEEP_PRERELEASES: 10
   # CUDA version of the build image. Matches the local CUDA 12.2 environment.
+  # CUDA 13 dropped Pascal entirely, so 12.x is the last series that can target sm_61.
   # NOTE: the container image cannot use the env context, so it is hardcoded in
-  # the build job below — keep it in sync with CUDA_VERSION.
+  # the build job below - keep it in sync with CUDA_VERSION.
   CUDA_VERSION: '12.2'
+  # Pin the prebuilt web UI. The fork downloads it from the ggml-org/llama-ui HF
+  # bucket; the fork's own release workflow pins this version because the
+  # "latest" layout fails scripts/ui-assets.cmake validation.
+  HF_UI_VERSION: 'b12017'
 
 jobs:
   check:
@@ -38,8 +46,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MANUAL_TAG: ${{ github.event.inputs.tag }}
         run: |
-          STABLE_RE='^v?[0-9]+\.[0-9]+\.[0-9]+$'
-          PRE_RE='^b[0-9]+$'
+          # v0.0.2-prism style tags (kept forever) and prism-b####-<sha> builds (pruned)
+          STABLE_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-prism)?$'
+          PRE_RE='^prism-b[0-9]+-[0-9a-f]{7,40}$'
           API="https://api.github.com/repos"
           AUTH=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
 
@@ -59,7 +68,9 @@ jobs:
             UPSTREAM=$(curl -fsS "${AUTH[@]}" "$API/$UPSTREAM_REPO/releases?per_page=100")
             LATEST=$(curl -fsS "${AUTH[@]}" "$API/$UPSTREAM_REPO/releases/latest" | jq -r '.tag_name // empty')
 
-            # Newest numbered release ("latest" endpoint first, then scan the list)
+            # Newest numbered release ("latest" endpoint first, then scan the list).
+            # The fork publishes prism-b#### as regular releases, so `latest` usually
+            # does not match and the scan below yields nothing.
             STABLE=""
             if [[ "$LATEST" =~ $STABLE_RE ]]; then
               STABLE="$LATEST"
@@ -68,11 +79,12 @@ jobs:
                 '[.[] | select(.draft | not) | .tag_name | select(test($re))] | .[0] // empty')
             fi
 
-            # Newest b#### release (highest build number)
+            # Newest prism-b#### release (highest build number)
             PRE=$(echo "$UPSTREAM" | jq -r --arg re "$PRE_RE" \
-              '[.[] | select(.draft | not) | .tag_name | select(test($re))] | sort_by(.[1:] | tonumber) | last // empty')
+              '[.[] | select(.draft | not) | .tag_name | select(test($re))]
+               | sort_by(capture("^prism-b(?<n>[0-9]+)-").n | tonumber) | last // empty')
 
-            echo "Newest upstream stable: ${STABLE:-none} | newest upstream b####: ${PRE:-none}"
+            echo "Newest upstream stable: ${STABLE:-none} | newest prism-b####: ${PRE:-none}"
 
             for T in "$STABLE" "$PRE"; do
               [ -z "$T" ] && continue
@@ -119,12 +131,12 @@ jobs:
           apt-get update && apt-get install -y \
             git cmake build-essential curl jq tar ninja-build ccache libssl-dev
 
-      - name: Checkout llama.cpp at tag
+      - name: Checkout PrismML llama.cpp at tag
         uses: actions/checkout@v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ matrix.tag }}
-          # Shallow clone: the build number comes from the tag (b####) or the API,
+          # Shallow clone: the build number comes from the tag (prism-b####) or the API,
           # so the full history is not needed.
           fetch-depth: 1
           submodules: recursive
@@ -142,12 +154,13 @@ jobs:
           TAG="${{ matrix.tag }}"
           COMMIT=$(git rev-parse --short=9 HEAD)
 
-          # b#### tags already carry the build number. For numbered releases the
-          # number is upstream's commit count, which the API reports in the Link
-          # header of a single-commit request (rel="last" -> page=<count>).
+          # prism-b####-<sha> tags already carry the build number. For numbered
+          # releases the number is upstream's commit count, which the API reports
+          # in the Link header of a single-commit request (rel="last" -> page=<count>).
           case "$TAG" in
-            b[0-9]*)
-              NUMBER="${TAG#b}"
+            prism-b[0-9]*-*)
+              NUMBER="${TAG#prism-b}"
+              NUMBER="${NUMBER%%-*}"
               ;;
             *)
               NUMBER=$(curl -fsSI \
@@ -170,9 +183,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-cuda122-sm61-${{ matrix.tag }}
+          key: ccache-prism-cuda122-sm61-${{ matrix.tag }}
           restore-keys: |
-            ccache-cuda122-sm61-
+            ccache-prism-cuda122-sm61-
 
       - name: Configure ccache environment
         run: |
@@ -183,21 +196,30 @@ jobs:
         run: |
           rm -rf build
 
+          # The fork only honours CMAKE_CUDA_ARCHITECTURES (there is no
+          # GGML_CUDA_ARCHITECTURES option), and it ships dedicated Pascal
+          # kernels (mmq-config-pascal-dp4a.cuh, PQ2_0 Pascal paths), so a
+          # plain "61" build produces real sm_61 SASS plus PTX.
           cmake -B build -G Ninja \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DGGML_CUDA=ON \
             -DCMAKE_CUDA_ARCHITECTURES="61" \
-            -DGGML_CUDA_ARCHITECTURES="61" \
             -DCMAKE_CUDA_FLAGS="-Wno-deprecated-gpu-targets" \
+            -DGGML_CUDA_FA_ALL_QUANTS=ON \
             -DGGML_CUDA_FORCE_MMQ=ON \
             -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_AVX512=OFF \
             -DBUILD_SHARED_LIBS=OFF \
             -DGGML_CUDA_NCCL=OFF \
-            -DGGML_NCCL=OFF \
             -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON \
             -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_IS_DEV=OFF \
@@ -205,7 +227,7 @@ jobs:
             -DLLAMA_BUILD_COMMIT=${{ steps.buildinfo.outputs.commit }} \
             -DCMAKE_BUILD_TYPE=Release
 
-      - name: Compile llama.cpp
+      - name: Compile PrismML llama.cpp
         run: |
           cmake --build build --config Release -j$(nproc)
 
@@ -225,13 +247,23 @@ jobs:
 
       - name: Package Binary Artifacts
         run: |
-          FOLDER_NAME="llama-cuda12-sm61-${{ matrix.tag }}"
+          FOLDER_NAME="prism-cuda12-sm61-${{ matrix.tag }}"
           mkdir -p "$FOLDER_NAME"
 
-          # Package only the main operational tools
-          cp build/bin/llama-cli "$FOLDER_NAME/" 2>/dev/null || true
-          cp build/bin/llama-server "$FOLDER_NAME/" 2>/dev/null || true
-          cp build/bin/llama-bench "$FOLDER_NAME/" 2>/dev/null || true
+          # Package the main operational tools plus the fork's unified `llama` binary
+          for bin in llama llama-cli llama-server llama-bench; do
+            if [ -f "build/bin/$bin" ]; then
+              cp "build/bin/$bin" "$FOLDER_NAME/"
+            fi
+          done
+
+          # llama-cli/llama-server/llama-bench are the minimum useful set
+          for bin in llama-cli llama-server llama-bench; do
+            if [ ! -f "$FOLDER_NAME/$bin" ]; then
+              echo "ERROR: expected binary build/bin/$bin was not produced" >&2
+              exit 1
+            fi
+          done
 
           du -sh "$FOLDER_NAME"
 
@@ -242,37 +274,39 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ matrix.tag }}
-          name: "llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          name: "PrismML llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
           body: |
-            Automated build of llama.cpp ${{ matrix.tag }} (build ${{ steps.buildinfo.outputs.number }}, commit ${{ steps.buildinfo.outputs.commit }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
+            Automated build of the [PrismML fork of llama.cpp](https://github.com/${{ env.UPSTREAM_REPO }}) (`${{ env.UPSTREAM_BRANCH }}` branch) at `${{ matrix.tag }}` (build ${{ steps.buildinfo.outputs.number }}, commit ${{ steps.buildinfo.outputs.commit }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
+
+            Includes the fork's low-bit formats (PQ2_0 / Q2_0 ternary) and its dedicated Pascal `sm_61` kernels (`GGML_CUDA_FORCE_MMQ=ON`, DP4A MMQ configs).
 
             Requires the CUDA ${{ env.CUDA_VERSION }} runtime libraries and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) on the host (or set `LD_LIBRARY_PATH` to a directory containing them).
-          # b#### builds are marked as pre-releases; numbered releases are regular releases
-          prerelease: ${{ startsWith(matrix.tag, 'b') }}
-          make_latest: ${{ !startsWith(matrix.tag, 'b') }}
-          files: llama-cuda12-sm61-${{ matrix.tag }}.tar.gz
+          # prism-b#### builds are marked as pre-releases; v* releases are regular releases
+          prerelease: ${{ startsWith(matrix.tag, 'prism-b') }}
+          make_latest: ${{ !startsWith(matrix.tag, 'prism-b') }}
+          files: prism-cuda12-sm61-${{ matrix.tag }}.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   cleanup:
-    # Keep every stable release, but only the newest N b#### pre-releases
+    # Keep every v* release, but only the newest N prism-b#### pre-releases
     needs: [check, build]
     if: ${{ !cancelled() && needs.check.result == 'success' }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Prune old b#### pre-releases
+      - name: Prune old prism-b#### pre-releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           gh api --paginate "repos/$REPO/releases?per_page=100" | jq -s 'add' > releases.json
 
-          # b#### releases, newest (highest number) first; skip the newest $KEEP_PRERELEASES
+          # prism-b#### releases, newest (highest number) first; skip the newest $KEEP_PRERELEASES
           jq -r --argjson keep "$KEEP_PRERELEASES" '
-            [.[] | select(.tag_name | test("^b[0-9]+$"))]
-            | sort_by(.tag_name[1:] | tonumber) | reverse | .[$keep:]
+            [.[] | select(.tag_name | test("^prism-b[0-9]+-"))]
+            | sort_by(.tag_name | capture("^prism-b(?<n>[0-9]+)-").n | tonumber) | reverse | .[$keep:]
             | .[] | "\(.id) \(.tag_name)"' releases.json > to_delete.txt
 
           if [ ! -s to_delete.txt ]; then
