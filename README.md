@@ -2,17 +2,64 @@
 
 ## Overview
 
-This repository contains a GitHub Actions workflow that automates the build process for the [llama.cpp](https://github.com/ggml-org/llama.cpp) project, specifically for Pascal generation GPUs (e.g., Tesla P4) using CUDA 12.2 and compute capability SM_61. The workflow checks for new releases of `llama.cpp` (both numbered releases such as `1.0.0` and `b####` pre-releases), compiles them with the necessary configurations, and packages the resulting binaries as a tarball for easy distribution.
+This repository builds [llama.cpp](https://github.com/ggml-org/llama.cpp) for Pascal generation GPUs (e.g. Tesla P4) using CUDA 12.2 and compute capability SM_61, and publishes the resulting binaries as tarballs.
+
+Two independent workflows are provided:
+
+| Workflow | Upstream | Purpose |
+| --- | --- | --- |
+| [`build.yml`](.github/workflows/build.yml) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | Mainline llama.cpp |
+| [`build-prismml.yml`](.github/workflows/build-prismml.yml) | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) | PrismML fork (private low-bit quant formats) |
+
+Both poll their upstream every 6 hours, compile with the same CUDA 12.2 / SM_61 configuration, and publish to this repository's releases. They are fully independent — disjoint tag namespaces, separate ccache keys, and each cleanup job prunes only its own tags — so neither can disturb the other.
 
 CUDA 12.2 is used to match the target environment. CUDA 13.0 dropped Maxwell, Pascal and Volta support entirely, so 12.x is the last series that can target Pascal.
 
+## The PrismML Fork
+
+[PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) is a fork of llama.cpp whose distinguishing feature is a set of **Prism-private quantisation types** that mainline does not have:
+
+| Type | ggml id | Description |
+| --- | --- | --- |
+| `PQ2_0` | 142 | 2-bit codec at group size 128 (mainline `Q2_0` is group 64) |
+| `PTQ1_0` | 143 | Ternary at group size 128, 1.75 bpw |
+| `PQ1_0` | 144 | `Q1_0` codec at group size 64 |
+| `PQ2_0M` | 145 | Min/max range-scale `Q2_0`, group 128, KV-cache only |
+
+These use ids ≥ 142 so they coexist with upstream's types rather than redefining them. The fork also ships a unified `llama` binary in addition to `llama-cli`, `llama-server` and `llama-bench`.
+
+The fork's default branch is `prism`; releases are tagged `prism-b<build>-<sha>` (e.g. `prism-b12232-f702476`).
+
+### What this build does and does not give you on Pascal
+
+The fork's CUDA work is aimed at modern hardware — its fast paths for `PTQ1_0` / `PQ2_0` are gated on Turing, Ada, Hopper and Blackwell (`GGML_CUDA_CC_TURING` and above). **There is no Prism-authored Pascal tuning.** The `mmq-config-pascal-*.cuh` files are upstream's, inherited unchanged.
+
+What you do get on SM_61 is the new **quantisation formats themselves**: the `vec_dot_*` dispatch in `mmvq.cu` is unconditional, so `PQ2_0`, `PTQ1_0`, `PQ1_0` and `PQ2_0M` all run on Pascal via the generic paths — just without the arch-specific prefetch and multi-column kernels. That is the reason to use this build on a P4: access to the low-bit formats, not extra speed.
+
+The fork's own CI targets CUDA 12.4+, but it compiles cleanly on 12.2: the version-gated code paths (`CCCL_MAJOR_VERSION >= 3`, `CUDART_VERSION >= 12080`) fall back to portable implementations. The shipped binary was verified to contain `sm_61` SASS and no other architecture.
+
 ## Release Policy
+
+Both workflows follow the same shape, with different tag patterns.
+
+### `build.yml` (mainline)
 
 - **Polling**: Upstream is checked every 6 hours. The newest numbered release and the newest `b####` release are each built if this repository doesn't already have a release with that tag.
 - **Numbered releases** (e.g. `1.0.0`): published as normal releases and **kept forever**.
 - **`b####` builds**: published as GitHub *pre-releases*. Only the **newest 10** are kept; older ones (and their tags) are deleted automatically. The count is set by `KEEP_PRERELEASES` in `.github/workflows/build.yml`.
 - **Manual builds**: run the workflow from the Actions tab. Enter a `tag` (e.g. `1.0.0` or `b5000`) to build that specific upstream tag, or leave it empty to build whatever is new.
-- **Version info**: the build number and commit hash are passed to the build explicitly, so `llama-server --version` reports the correct values (for `b####` builds the build number matches the tag).
+
+### `build-prismml.yml` (PrismML fork)
+
+- **Polling**: The fork is checked every 6 hours. The newest `prism-b####-<sha>` release and the newest `v#.#.#-prism` tag are each built if not already present.
+- **`prism-b####-<sha>` builds**: published as GitHub *pre-releases*. Only the **newest 10** are kept; older ones (and their tags) are deleted automatically.
+- **`v#.#.#-prism` tags**: published as normal releases and **kept forever**.
+- **Manual builds**: run the workflow from the Actions tab. Enter a `tag` (e.g. `prism-b12232-f702476`) to build that specific fork tag, or leave it empty to build whatever is new.
+
+### Both
+
+- **Version info**: the build number and commit hash are passed to the build explicitly, so `llama-server --version` reports the correct values (for `b####` / `prism-b####` builds the build number matches the tag).
+- **Scheduling caveat**: GitHub only runs `schedule` triggers from the default branch. Both workflows must be on `main` for the 6-hourly polling to fire.
 
 ## Why Use This?
 
@@ -23,8 +70,15 @@ CUDA 12.2 is used to match the target environment. CUDA 13.0 dropped Maxwell, Pa
 ## How to Use
 
 1. **Download the Tarball**:
-   - Go to the [Releases page](https://github.com/your-repo/llama.cpp/releases) of this repository.
-   - Download the latest release tarball (e.g., `llama-cuda12-sm61-<tag>.tar.gz`). Pre-releases (`b####`) are the newest builds; numbered releases are the stable ones.
+   - Go to the [Releases page](https://github.com/skruje/llama.cpp-cuda12-sm61/releases) of this repository.
+   - Download the tarball you want. Both workflows use the same naming scheme, so the tag tells you which upstream it came from:
+
+     | Tag pattern | Upstream | Example asset |
+     | --- | --- | --- |
+     | `b####`, `v#.#.#` | mainline llama.cpp | `llama-cuda12-sm61-b12864.tar.gz` |
+     | `prism-b####-<sha>`, `v#.#.#-prism` | PrismML fork | `llama-cuda12-sm61-prism-b12232-f702476.tar.gz` |
+
+   - Pre-releases (`b####` / `prism-b####-<sha>`) are the newest builds; numbered releases are the stable ones.
 
 2. **Extract the Tarball**:
    ```sh
@@ -35,12 +89,20 @@ CUDA 12.2 is used to match the target environment. CUDA 13.0 dropped Maxwell, Pa
    - Navigate to the extracted directory.
    - Run the desired binary (e.g., `./llama-cli`).
 
+### Which build should I use?
+
+- **Mainline (`build.yml`)** — the safe default. Tracks upstream llama.cpp and supports the standard quantisation formats.
+- **PrismML (`build-prismml.yml`)** — use this if you need the fork's private low-bit formats (`PQ2_0`, `PTQ1_0`, `PQ1_0`, `PQ2_0M`), which mainline cannot load. It also ships a unified `llama` binary that dispatches to the subcommands. Note that the fork's arch-specific fast paths for these formats do not apply to Pascal — see [above](#what-this-build-does-and-does-not-give-you-on-pascal).
+
+Both are built with identical CUDA 12.2 / SM_61 settings and have the same runtime requirements, so you can switch between them freely.
+
 ### Requirements
 
 The tarball contains the binaries only. The host needs:
 
 - An NVIDIA driver (`libcuda.so.1`) — tested on 535.309.01.
 - The CUDA 12.2 runtime libraries (`libcudart`, `libcublas`, `libcublasLt`), normally installed with the CUDA toolkit or available from the host's CUDA installation.
+- OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) — both workflows build with `LLAMA_OPENSSL=ON`.
 
 If the CUDA libraries are not in the default loader path, point at them explicitly:
 
@@ -51,15 +113,18 @@ LD_LIBRARY_PATH=/usr/local/cuda-12.2/lib64 ./llama-cli --version
 ### Example
 
 ```sh
-# Download and extract the tarball
-wget https://github.com/skruje/llama.cpp-cuda12-sm61/releases/download/<tag>/llama-cuda12-sm61-<tag>.tar.gz
-tar -xzvf llama-cuda12-sm61-<tag>.tar.gz
+# Mainline build
+wget https://github.com/skruje/llama.cpp-cuda12-sm61/releases/download/b12864/llama-cuda12-sm61-b12864.tar.gz
+tar -xzvf llama-cuda12-sm61-b12864.tar.gz
+./llama-cuda12-sm61-b12864/llama-cli --version
 
-# Run the llama-cli binary
-./llama-cuda12-sm61-<tag>/llama-cli --version
+# PrismML fork build
+wget https://github.com/skruje/llama.cpp-cuda12-sm61/releases/download/prism-b12232-f702476/llama-cuda12-sm61-prism-b12232-f702476.tar.gz
+tar -xzvf llama-cuda12-sm61-prism-b12232-f702476.tar.gz
+./llama-cuda12-sm61-prism-b12232-f702476/llama-cli --version
 ```
 
-Example output (build number and commit are now filled in; values are illustrative):
+Example output (build number and commit are filled in; values are illustrative):
 
 ```
 version: 1.0.0 (build 9000, commit abc1234)
