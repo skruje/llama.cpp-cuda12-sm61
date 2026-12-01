@@ -17,10 +17,13 @@ on:
         required: false
         default: true
       apply_pascallama_patch:
-        description: 'Apply madsteph74/pascallama.cpp Pascal DP4A tuning (96-row MMQ tiles + #pragma unroll)'
+        # Disabled by default: forcing 96-row MMQ tiles + outer-loop #pragma unroll
+        # regressed pp512 ~2x on Tesla P4 (sm_61, CUDA 12.2) — 393.68 vs 816.77 t/s
+        # on Qwen3.5-4B Q4_K_M — due to register spilling / SM occupancy loss.
+        description: 'Apply madsteph74/pascallama.cpp Pascal DP4A tuning (96-row MMQ tiles + #pragma unroll; default false due to pp512 regression on P4)'
         type: boolean
         required: false
-        default: true
+        default: false
       include_tests:
         description: 'Build and package the 3 joris-sta CUDA oracle test binaries (test-turbo3-native, test-ptq1-pascal, test-gdn-chunk-pascal)'
         type: boolean
@@ -43,7 +46,7 @@ jobs:
       contents: write
     env:
       APPLY_JORIS: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_joris_patches }}
-      APPLY_PASCALLAMA: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_pascallama_patch }}
+      APPLY_PASCALLAMA: ${{ github.event_name == 'workflow_dispatch' && inputs.apply_pascallama_patch }}
       INCLUDE_TESTS: ${{ github.event_name != 'workflow_dispatch' || inputs.include_tests }}
     defaults:
       run:
