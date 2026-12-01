@@ -30,8 +30,6 @@ These use ids ≥ 142 so they coexist with upstream's types rather than redefini
 
 The fork's default branch is `prism`; releases are tagged `prism-b<build>-<sha>` (e.g. `prism-b12232-f702476`).
 
-The fork's own CI targets CUDA 12.4+, but it compiles cleanly on 12.2: the version-gated code paths (`CCCL_MAJOR_VERSION >= 3`, `CUDART_VERSION >= 12080`) fall back to portable implementations. The shipped binary was verified to contain `sm_61` SASS and no other architecture.
-
 ## Release Policy
 
 Both workflows follow the same shape, with different tag patterns.
