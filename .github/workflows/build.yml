@@ -1,4 +1,4 @@
-name: Build mainline llama.cpp for Pascal GPUs (CUDA 12 / sm61)
+name: Build llama.cpp for Pascal GPUs (CUDA 12 / sm_61)
 
 on:
   schedule:
@@ -243,7 +243,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ matrix.tag }}
-          name: "mainline llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          name: "llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm_61)"
           body: |
             Automated build of [ggml-org/llama.cpp](https://github.com/${{ env.UPSTREAM_REPO }}) [`${{ matrix.tag }}`](https://github.com/${{ env.UPSTREAM_REPO }}/releases/tag/${{ matrix.tag }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
 

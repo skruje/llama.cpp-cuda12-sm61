@@ -1,4 +1,4 @@
-# llama.cpp for Pascal GPUs (CUDA 12 / sm61)
+# llama.cpp for Pascal GPUs (CUDA 12 / sm_61)
 
 ## Overview
 

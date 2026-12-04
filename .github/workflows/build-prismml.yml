@@ -1,4 +1,4 @@
-name: Build PrismML llama.cpp for Pascal GPUs (CUDA 12 / sm61)
+name: Build PrismML llama.cpp for Pascal GPUs (CUDA 12 / sm_61)
 
 # Sibling of build.yml (which tracks ggml-org/llama.cpp). This workflow tracks the
 # PrismML fork instead. The two are independent: they use disjoint tag namespaces
@@ -279,7 +279,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ matrix.tag }}
-          name: "PrismML llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          name: "PrismML llama.cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm_61)"
           body: |
             Automated build of the [PrismML fork of llama.cpp](https://github.com/${{ env.UPSTREAM_REPO }}) [`${{ matrix.tag }}`](https://github.com/${{ env.UPSTREAM_REPO }}/releases/tag/${{ matrix.tag }}) (`${{ env.UPSTREAM_BRANCH }}` branch) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
 

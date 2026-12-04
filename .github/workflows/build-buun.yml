@@ -1,4 +1,4 @@
-name: Build buun-llama-cpp for Pascal GPUs (CUDA 12 / sm61)
+name: Build buun-llama-cpp for Pascal GPUs (CUDA 12 / sm_61)
 
 # Sibling of build.yml (ggml-org) and build-prismml.yml (PrismML fork). This one
 # tracks spiritbuun/buun-llama-cpp. The three are independent: disjoint tag
@@ -270,7 +270,7 @@ jobs:
         with:
           # Namespaced so buun's b#### tags cannot collide with build.yml's b#### releases
           tag_name: buun-${{ matrix.tag }}
-          name: "buun-llama-cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
+          name: "buun-llama-cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm_61)"
           body: |
             Automated build of [`spiritbuun/buun-llama-cpp`](https://github.com/${{ env.UPSTREAM_REPO }}) [`${{ matrix.tag }}`](https://github.com/${{ env.UPSTREAM_REPO }}/releases/tag/${{ matrix.tag }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
 
