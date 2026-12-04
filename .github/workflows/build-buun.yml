@@ -39,6 +39,7 @@ jobs:
     outputs:
       matrix: ${{ steps.check.outputs.matrix }}
       has_work: ${{ steps.check.outputs.has_work }}
+      changelog: ${{ steps.changelog.outputs.changelog }}
     steps:
       - name: Determine which upstream tags need building
         id: check
@@ -101,6 +102,103 @@ jobs:
             echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
             echo "Matrix: $MATRIX"
           fi
+
+      - name: Build upstream changelog
+        id: changelog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Summarise the upstream release notes for every release since the last
+          # one we built, so a poll that skipped several releases still shows all
+          # of their changes. Emitted as a single markdown block.
+          #
+          # buun publishes git tags but no GitHub releases, so there are usually no
+          # notes to quote. When a tag has no release we fall back to the commit
+          # subject, which is the closest thing to a changelog entry.
+          API="https://api.github.com/repos"
+          AUTH=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
+
+          # Collapse a release body to a short summary. Upstream uses two shapes:
+          #   b####   -> the changelog is the first line inside a <details> block
+          #   v#.#.#  -> prose Overview plus "### Section" headings with bullets
+          # Anything else (forks) falls back to the prose/heading treatment.
+          summarize() {
+            jq -Rs '
+              def summarize:
+                ( . // "" )
+                | if test("<details") then
+                    ( capture("(?s)<details[^>]*>\\s*\\n\\s*\\n?(?<first>[^\\n]+)") | .first )
+                  else
+                    ( split("\n")
+                      | map(select(test("^\\*\\*(Website|Attestations|macOS|Linux|Android|Windows|openEuler|UI|Pre-built|Intel GPU)") | not))
+                      | map(select(test("^\\s*-\\s*\\[") | not))
+                      | map(select(test("^\\s*$") | not))
+                      | reduce .[] as $l ({out: [], sec: null, n: 0};
+                          if ($l | test("^#{2,3} ")) then
+                            (if .sec != null then .out += ["\(.sec) — \(.n) items"] else . end)
+                            | .sec = $l | .n = 0
+                          elif ($l | test("^- ")) then .n += 1
+                          else .out += [$l] end)
+                      | (if .sec != null then .out += ["\(.sec) — \(.n) items"] else . end)
+                      | .out
+                      | map(select(test("^## (Assets|More info|Changelog)") | not))
+                      | map(select(test("— 0 items$") | not))
+                      | map(select(test("^\\*\\*Nightly build") | not))
+                      | map(select(test("^[0-9a-f]{7,} ") | not))
+                      | .[0:12] | join("\n") )
+                  end;
+              summarize'
+          }
+
+          # All upstream tags, newest first
+          curl -fsS "${AUTH[@]}" "$API/$UPSTREAM_REPO/tags?per_page=100" > upstream.json
+
+          # The newest tag we have already built in this repo
+          BUILT=$(curl -fsS "${AUTH[@]}" "$API/${{ github.repository }}/releases?per_page=100" \
+            | jq -r '[.[] | .tag_name | select(test("^buun-(b[0-9]+|v?[0-9]+\\.[0-9]+\\.[0-9]+)$"))] | .[0] // empty')
+          BUILT="${BUILT#buun-}"
+
+          echo "Last built upstream tag: ${BUILT:-none}"
+
+          if [ -z "$BUILT" ]; then
+            RANGE=$(jq -c '[.[] | .name][0:1]' upstream.json)
+          else
+            RANGE=$(jq -c --arg last "$BUILT" '
+              (map(.name) | index($last)) as $i
+              | if $i == null then .[0:1] else .[0:$i] end' upstream.json)
+          fi
+
+          COUNT=$(echo "$RANGE" | jq 'length')
+          echo "Summarising $COUNT upstream tag(s)"
+
+          {
+            echo "changelog<<CHANGELOG_EOF"
+            echo "### Upstream changes"
+            echo
+            if [ "$COUNT" = "0" ]; then
+              echo "_No upstream tags found since the last build._"
+            else
+              # Index-based loop: bodies are multi-line, so a `while read` over a
+              # tab-separated stream would split them across iterations.
+              for i in $(seq 0 $((COUNT - 1))); do
+                TAG=$(echo "$RANGE" | jq -r ".[$i].name")
+                SHA=$(echo "$RANGE" | jq -r ".[$i].commit.sha")
+                echo "#### [\`$TAG\`](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG)"
+                echo
+                # Prefer the release notes when the tag has a release; otherwise use
+                # the commit subject.
+                BODY=$(curl -sS "${AUTH[@]}" "$API/$UPSTREAM_REPO/releases/tags/$TAG" | jq -r '.body // empty' 2>/dev/null || true)
+                if [ -n "$BODY" ]; then
+                  echo "$BODY" | summarize
+                else
+                  curl -fsS "${AUTH[@]}" "$API/$UPSTREAM_REPO/commits/$SHA" \
+                    | jq -r '.commit.message | split("\n")[0]'
+                fi
+                echo
+              done
+            fi
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -272,11 +370,13 @@ jobs:
           tag_name: buun-${{ matrix.tag }}
           name: "buun-llama-cpp ${{ matrix.tag }} (CUDA ${{ env.CUDA_VERSION }} / sm61)"
           body: |
-            Automated build of [`spiritbuun/buun-llama-cpp`](https://github.com/${{ env.UPSTREAM_REPO }}) at `${{ matrix.tag }}` (build ${{ steps.buildinfo.outputs.number }}, commit ${{ steps.buildinfo.outputs.commit }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
+            Automated build of [`spiritbuun/buun-llama-cpp`](https://github.com/${{ env.UPSTREAM_REPO }}) [`${{ matrix.tag }}`](https://github.com/${{ env.UPSTREAM_REPO }}/releases/tag/${{ matrix.tag }}) compiled with CUDA ${{ env.CUDA_VERSION }} for Pascal architecture (Compute Capability 6.1).
 
             Built vanilla from the upstream tag - no patches applied. CUDA flags: `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_ALL_QUANTS=ON`, `GGML_CUDA_TURBO_FA=ON`, `GGML_CUDA_FORCE_MMQ=ON`.
 
             Requires the CUDA ${{ env.CUDA_VERSION }} runtime libraries and OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) on the host (or set `LD_LIBRARY_PATH` to a directory containing them).
+
+            ${{ needs.check.outputs.changelog }}
           # buun-b#### builds are marked as pre-releases; buun-v* releases are regular releases
           prerelease: ${{ startsWith(matrix.tag, 'b') }}
           make_latest: ${{ !startsWith(matrix.tag, 'b') }}
