@@ -2,8 +2,10 @@ name: Build llama.cpp for Pascal GPUs (CUDA 12 / sm_61)
 
 on:
   schedule:
-    # Polls upstream every 6 hours for new stable and b#### releases
-    - cron: '0 */6 * * *'
+    # Polls upstream every 2 hours for new stable and b#### releases.
+    # GitHub's scheduler is best-effort and can lag under load, so the real
+    # interval is often longer than this.
+    - cron: '0 */2 * * *'
   workflow_dispatch: # Allows manual triggers from GitHub UI
     inputs:
       tag:

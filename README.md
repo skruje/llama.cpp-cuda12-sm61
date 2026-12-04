@@ -12,7 +12,7 @@ Three independent workflows are provided:
 | [`build-prismml.yml`](.github/workflows/build-prismml.yml) | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) | PrismML fork (private low-bit quant formats) |
 | [`build-buun.yml`](.github/workflows/build-buun.yml) | [spiritbuun/buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) | buun fork (experimental inference research) |
 
-All three poll their upstream every 6 hours, compile with the same CUDA 12.2 / SM_61 configuration, and publish to this repository's releases. They are fully independent — disjoint tag namespaces, separate ccache keys, and each cleanup job prunes only its own tags — so none can disturb the others.
+All three poll their upstream on a schedule (every 2 hours for mainline, every 6 hours for the forks), compile with the same CUDA 12.2 / SM_61 configuration, and publish to this repository's releases. They are fully independent — disjoint tag namespaces, separate ccache keys, and each cleanup job prunes only its own tags — so none can disturb the others.
 
 CUDA 12.2 is used to match the target environment. CUDA 13.0 dropped Maxwell, Pascal and Volta support entirely, so 12.x is the last series that can target Pascal.
 
@@ -47,7 +47,7 @@ All three workflows follow the same shape, with different tag patterns.
 
 ### `build.yml` (mainline)
 
-- **Polling**: Upstream is checked every 6 hours. The newest numbered release and the newest `b####` release are each built if this repository doesn't already have a release with that tag.
+- **Polling**: Upstream is checked every 2 hours. The newest numbered release and the newest `b####` release are each built if this repository doesn't already have a release with that tag.
 - **Numbered releases** (e.g. `1.0.0`): published as normal releases and **kept forever**.
 - **`b####` builds**: published as GitHub *pre-releases*. Only the **newest 10** are kept; older ones (and their tags) are deleted automatically. The count is set by `KEEP_PRERELEASES` in `.github/workflows/build.yml`.
 - **Manual builds**: run the workflow from the Actions tab. Enter a `tag` (e.g. `1.0.0` or `b5000`) to build that specific upstream tag, or leave it empty to build whatever is new.
@@ -69,7 +69,7 @@ All three workflows follow the same shape, with different tag patterns.
 ### All
 
 - **Version info**: the build number and commit hash are passed to the build explicitly, so `llama-server --version` reports the correct values (for `b####` / `prism-b####` builds the build number matches the tag).
-- **Scheduling caveat**: GitHub only runs `schedule` triggers from the default branch. All three workflows must be on `main` for the 6-hourly polling to fire.
+- **Scheduling caveat**: GitHub only runs `schedule` triggers from the default branch, and its scheduler is best-effort — runs can be delayed or dropped under load, so the real interval is often longer than the cron expression suggests. All three workflows must be on `main` for polling to fire.
 
 ## Why Use This?
 
