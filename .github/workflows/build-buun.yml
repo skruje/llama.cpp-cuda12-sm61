@@ -123,9 +123,10 @@ jobs:
           #   v#.#.#  -> prose Overview plus "### Section" headings with bullets
           # Anything else (forks) falls back to the prose/heading treatment.
           summarize() {
-            jq -Rs '
+            jq -Rsr '
               def summarize:
                 ( . // "" )
+                | gsub("\r"; "")
                 | if test("<details") then
                     ( capture("(?s)<details[^>]*>\\s*\\n\\s*\\n?(?<first>[^\\n]+)") | .first )
                   else
